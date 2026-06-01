@@ -1,0 +1,28 @@
+dev.luau
+
+# Build files
+/*.rbxm
+/*.rbxmx
+/*.rbxl
+/*.rbxlx
+
+# Misc
+sourcemap.json
+wally.lock
+wally.toml
+Packages/
+tools/
+examples/
+bench/
+tests/
+.todo
+
+# Profiling
+__pycache__
+profile*
+
+# Time trace
+trace.json
+
+# Code coverage
+coverage.out

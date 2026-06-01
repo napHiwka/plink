@@ -1,0 +1,38 @@
+{
+  "inlay_hints": {
+    "enabled": true,
+  },
+  "languages": {
+    "Luau": {
+      "formatter": {
+        "external": {
+          "command": "stylua",
+          "arguments": ["-"],
+        },
+      },
+    },
+  },
+  "lsp": {
+    "luau-lsp": {
+      "settings": {
+        "roblox": {
+          "enabled": false,
+        },
+        "fflags": {
+          "enable_new_solver": true,
+        },
+        "luau-lsp": {
+          "sourcemap": { "enabled": false },
+          "inlayHints": {
+            "parameterNames": "all",
+            "parameterTypes": true,
+            "typeHintMaxLength": 80,
+          },
+          "hover": {
+            "showTableKinds": true,
+          }
+        },
+      },
+    },
+  },
+}
