@@ -15,6 +15,7 @@ tools/
 examples/
 bench/
 tests/
+modules/
 .todo
 
 # Profiling

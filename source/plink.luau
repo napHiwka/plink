@@ -2,10 +2,11 @@
 --!optimize 2
 --!native
 
-local _unpack = table.unpack
-local _floor = math.floor
+-- Plink ECS v0.1
 local Plink = {}
 
+local _unpack = table.unpack
+local _floor = math.floor
 -- ============================================================
 -- Public types
 -- ============================================================
