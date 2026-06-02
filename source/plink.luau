@@ -39,15 +39,23 @@ export type World = {
 	--- Same as set but suppresses all hook calls.
 	--- Structural changes still pass so queries remain correct.
 	setSilent: (self: World, entity: Entity, compId: ComponentId, value: unknown) -> (),
+	--- Single-slot patch: computes new value from old without repeated decode/get and guarantees one update event
+	patch: (self: World, entity: Entity, compId: ComponentId, fn: (unknown) -> unknown) -> (),
 	--- Remove a component from an entity. Fires onRemove hook.
 	remove: (self: World, entity: Entity, compId: ComponentId) -> (),
 	--- Read a component value. Returns nil if entity is dead or lacks the component.
 	get: (self: World, entity: Entity, compId: ComponentId) -> unknown,
+	--- Returns all components attached to an entity as a map.
+	--- If the entity is invalid or no longer matches its internal slot handle, returns an empty table.
+	getAll: (self: World, entity: Entity) -> { [ComponentId]: unknown },
 	--- Return true if the entity has the given component.
 	has: (self: World, entity: Entity, compId: ComponentId) -> boolean,
 	--- Return true if the entity has ANY of the given components.
 	hasAny: (self: World, entity: Entity, ...ComponentId) -> boolean,
-	--- Return the number of entities that currently have compId.
+	--- Return true if the entity has ALL specified components.
+	hasAll: (self: World, entity: Entity, ...ComponentId) -> boolean,
+	--- Return the number of entities that currently have compId as of the last sync().
+	--- May be higher than the true live count if removes are pending.
 	count: (self: World, compId: ComponentId) -> number,
 	--- Iterate all entities with compId without a query object.
 	--- Mutation-safe for the current entity; structural mutations to OTHER
@@ -66,12 +74,61 @@ export type World = {
 	trackChanges: (self: World, ...ComponentId) -> (),
 	--- Return true if entity's tracked component was written during the current epoch.
 	changed: (self: World, entity: Entity, compId: ComponentId) -> boolean,
+	--- Run a hook on every entities with zero components.
+	orphans: (self: World, fn: (entity: Entity) -> ()) -> (),
 	--- Register a hook fired synchronously when compId is ADDED to an entity.
 	onAdd: (self: World, compId: ComponentId, fn: OnAddCallback) -> (),
 	--- Register a hook fired synchronously when compId VALUE changes on an entity.
 	onChange: (self: World, compId: ComponentId, fn: OnChangeCallback) -> (),
 	--- Register a hook fired synchronously when compId is REMOVED from an entity.
 	onRemove: (self: World, compId: ComponentId, fn: OnRemoveCallback) -> (),
+}
+
+export type Snapshot = {
+	--- Filter out entities that have any of the given components.
+	--- Rebuilds the snapshot in-place and returns self for chaining.
+	without: (self: Snapshot, ...ComponentId) -> Snapshot,
+	--- Return the number of entities in this snapshot.
+	size: (self: Snapshot) -> number,
+	--- Call fn(entity, v1, v2, ...) for every entity in the snapshot.
+	each: (self: Snapshot, fn: (...unknown) -> ()) -> (),
+	--- Return a stateless iterator: for entity, v1, v2, ... in snap:iter() do
+	iter: (self: Snapshot) -> () -> ...any,
+}
+
+export type Query = {
+	--- Exclude entities that have any of the given components from results.
+	--- Rebuilds membership immediately and returns self for chaining.
+	without: (self: Query, ...ComponentId) -> Query,
+	--- Return the number of entities currently matching this query.
+	size: (self: Query) -> number,
+	--- Call fn(entity, v1, v2, ...) for every matching entity.
+	--- Query membership reflects the last world:sync().
+	each: (self: Query, fn: (...unknown) -> ()) -> (),
+	--- Return a stateless iterator: for entity, v1, v2, ... in q:iter() do
+	--- Query membership reflects the last world:sync().
+	iter: (self: Query) -> () -> ...any,
+	--- Capture a point-in-time immutable snapshot of current query results.
+	snapshot: (self: Query) -> Snapshot,
+	--- Deregister this query from the world. Must be called when done.
+	--- After release, each/iter return nothing and size returns 0.
+	release: (self: Query) -> (),
+}
+
+export type Observer = {
+	--- Call fn(entity, v1, v2, ...) for each entity that changed since last drain.
+	--- Drains the pending set: entities are not re-reported until they change again.
+	each: (self: Observer, fn: (...unknown) -> ()) -> (),
+	--- Return a stateless iterator over changed entities, draining as it goes.
+	--- Entities visited before the iterator is exhausted are not re-reported.
+	iter: (self: Observer) -> () -> ...any,
+	--- Discard all pending change records without visiting them.
+	clear: (self: Observer) -> (),
+	--- Return the number of entities pending in this observer.
+	size: (self: Observer) -> number,
+	--- Deregister this observer and remove all its hooks.
+	--- Must be called when done to avoid hook accumulation.
+	release: (self: Observer) -> (),
 }
 
 -- ============================================================
@@ -107,6 +164,46 @@ type HookRef<T> = {
 	arr: { T },
 	fn: T,
 }
+
+type SnapshotInternal = {
+	_worldHandles: HandleMap,
+	_worldStorages: StorageMap,
+	_reqStorages: StorageList,
+	_reqCount: number,
+	_exclIds: ComponentIdList,
+	_exclCount: number,
+	_handles: { Entity },
+	_columns: { ValueTable },
+	_rebuild: (self: SnapshotInternal) -> (),
+} & Snapshot
+
+type QueryInternal = {
+	_reqIds: ComponentIdList,
+	_exclIds: ComponentIdList,
+	_reqCount: number,
+	_exclCount: number,
+	_reqValues: ValueTableList,
+	_reqStorages: StorageList,
+	_handles: HandleMap,
+	_storages: StorageMap,
+	_worldQueries: { any },
+	_slots: SlotList,
+	_slotIndex: SlotIndex,
+	_released: boolean,
+} & Query
+
+type ObserverInternal = {
+	_reqIds: ComponentIdList,
+	_reqCount: number,
+	_reqValues: ValueTableList,
+	_handles: HandleMap,
+	_pending: SlotList,
+	_pendingIndex: SlotIndex,
+	_addRefs: { HookRef<OnAddCallback> },
+	_changeRefs: { HookRef<OnChangeCallback> },
+	_removeRefs: { HookRef<OnRemoveCallback> },
+	_released: boolean,
+} & Observer
 
 -- ============================================================
 -- Encoding
@@ -147,7 +244,7 @@ local function getStorage(storages: StorageMap, compId: ComponentId): Storage
 	return s
 end
 
---- On structural changes (component added, component removed, entity created, entity destroyed)
+--- Schedules a slot for query-membership re-evaluation on the next world:sync()
 local function markDirty(dirtySlots: { [Slot]: boolean }, dirtyList: SlotList, slot: Slot)
 	if not dirtySlots[slot] then
 		dirtySlots[slot] = true
@@ -610,21 +707,7 @@ end
 local SnapshotProto = {}
 local SnapshotMeta = { __index = SnapshotProto }
 
-export type Snapshot = typeof(setmetatable(
-	{} :: {
-		_worldHandles: HandleMap,
-		_worldStorages: StorageMap,
-		_reqStorages: StorageList,
-		_reqCount: number,
-		_exclIds: ComponentIdList,
-		_exclCount: number,
-		_handles: { Entity },
-		_columns: { ValueTable },
-	},
-	SnapshotMeta
-))
-
-function SnapshotProto._rebuild(self: Snapshot)
+function SnapshotProto._rebuild(self: SnapshotInternal)
 	local rs: StorageList = self._reqStorages
 	local reqCount = self._reqCount
 	local exclIds = self._exclIds
@@ -702,7 +785,7 @@ function SnapshotProto:without(...): Snapshot
 end
 
 function SnapshotProto:size(): number
-	return #(self :: Snapshot)._handles
+	return #(self :: SnapshotInternal)._handles
 end
 
 function SnapshotProto:each(fn: (...unknown) -> ())
@@ -743,7 +826,7 @@ function SnapshotProto:each(fn: (...unknown) -> ())
 	end
 end
 
-function SnapshotProto.iter(self: Snapshot): () -> ...any
+function SnapshotProto.iter(self: SnapshotInternal): () -> ...any
 	local h = self._handles
 	local cols = self._columns
 	local reqCount = self._reqCount
@@ -808,25 +891,7 @@ end
 local QueryProto = {}
 local QueryMeta = { __index = QueryProto }
 
-export type Query = typeof(setmetatable(
-	{} :: {
-		_reqIds: ComponentIdList,
-		_exclIds: ComponentIdList,
-		_reqCount: number,
-		_exclCount: number,
-		_reqValues: ValueTableList,
-		_reqStorages: StorageList,
-		_handles: HandleMap,
-		_storages: StorageMap,
-		_worldQueries: { any },
-		_slots: SlotList,
-		_slotIndex: SlotIndex,
-		_released: boolean,
-	},
-	QueryMeta
-))
-
-function QueryProto:without(...)
+function QueryProto:without(...): Query
 	if self._released then
 		return self
 	end
@@ -857,7 +922,7 @@ function QueryProto:_rebuild()
 end
 
 function QueryProto:size(): number
-	return #(self :: Query)._slots
+	return #(self :: QueryInternal)._slots
 end
 
 function QueryProto:release()
@@ -984,7 +1049,7 @@ function QueryProto:snapshot()
 		_exclCount = self._exclCount,
 		_handles = {} :: { Entity },
 		_columns = cols,
-	}, SnapshotMeta)
+	}, SnapshotMeta) :: SnapshotInternal
 	snap:_rebuild()
 	return snap
 end
@@ -994,22 +1059,6 @@ end
 -- ============================================================
 local ObserverProto = {}
 local ObserverMeta = { __index = ObserverProto }
-
-export type Observer = typeof(setmetatable(
-	{} :: {
-		_reqIds: ComponentIdList,
-		_reqCount: number,
-		_reqValues: ValueTableList,
-		_handles: HandleMap,
-		_pending: SlotList,
-		_pendingIndex: SlotIndex,
-		_addRefs: { HookRef<OnAddCallback> },
-		_changeRefs: { HookRef<OnChangeCallback> },
-		_removeRefs: { HookRef<OnRemoveCallback> },
-		_released: boolean,
-	},
-	ObserverMeta
-))
 
 local function observerMarkSlot(pending: SlotList, pendingIndex: SlotIndex, slot: Slot)
 	if pendingIndex[slot] ~= nil then
@@ -1035,7 +1084,7 @@ local function observerUnmarkSlot(pending: SlotList, pendingIndex: SlotIndex, sl
 	pendingIndex[slot] = nil
 end
 
-local function observerClear(obs: Observer)
+local function observerClear(obs: ObserverInternal)
 	local pending = obs._pending
 	local pendingIndex = obs._pendingIndex
 	for i = #pending, 1, -1 do
@@ -1044,7 +1093,7 @@ local function observerClear(obs: Observer)
 	end
 end
 
-local function observerBeginDrain(obs: Observer, n: number)
+local function observerBeginDrain(obs: ObserverInternal, n: number)
 	local pending = obs._pending
 	local pendingIndex = obs._pendingIndex
 	for i = 1, n do
@@ -1052,7 +1101,7 @@ local function observerBeginDrain(obs: Observer, n: number)
 	end
 end
 
-local function observerDropPrefix(obs: Observer, n: number)
+local function observerDropPrefix(obs: ObserverInternal, n: number)
 	local pending = obs._pending
 	local pendingIndex = obs._pendingIndex
 	local total = #pending
@@ -1286,7 +1335,7 @@ function ObserverProto:clear()
 end
 
 function ObserverProto:size(): number
-	return #(self :: Observer)._pending
+	return #(self :: ObserverInternal)._pending
 end
 
 function ObserverProto:release()
@@ -1409,7 +1458,6 @@ Plink.world = function(): World
 		_handles[slot] = nil
 		_gens[slot] += 1
 		_freeSlots[#_freeSlots + 1] = slot
-		markDirty(_dirty, _dirtyList, slot)
 	end
 
 	function world:clear(entity: Entity)
@@ -1439,22 +1487,9 @@ Plink.world = function(): World
 		end
 
 		local storage = _storages[compId]
-		local oldValue = nil
-		local isPending = false
-		if storage ~= nil then
-			local raw = storage.values[slot]
-			if raw ~= nil then
-				local p = storage.pending
-				if p ~= nil and p[slot] then
-					isPending = true
-				else
-					oldValue = raw
-				end
-			end
-		end
-
+		local oldValue = storage ~= nil and storage.values[slot] or nil
 		if oldValue == nil then
-			-- STRUCTURAL: component is new on this entity
+			-- STRUCTURAL ADD (new, or re-add of a pending-removed slot)
 			if storage == nil then
 				storage = makeStorage()
 				_storages[compId] = storage
@@ -1464,16 +1499,18 @@ Plink.world = function(): World
 			if versions ~= nil then
 				versions[slot] = _epoch
 			end
-			if isPending then
-				-- Cancel the pending removal
-				local p = storage.pending :: { [Slot]: true }
-				p[slot] = nil
+
+			-- Check if slot is pending removal (still in slot-list, just nil'd)
+			local p = storage.pending
+			if p ~= nil and p[slot] then
+				p[slot] = nil -- cancel the deferred slot-list removal
 			else
-				--New: extend set
+				-- New: extend set
 				local n = #storage.slots + 1
 				storage.slots[n] = slot
 				storage.slotIndex[slot] = n
 			end
+
 			local ids = _compIds[slot]
 			ids[#ids + 1] = compId
 			local h = _hooks[compId]
@@ -1511,36 +1548,101 @@ Plink.world = function(): World
 			return
 		end
 		if value == nil then
-			local old = removeComponentFromSlot(_storages, _compIds, slot, compId)
-			if old ~= nil then
-				markDirty(_dirty, _dirtyList, slot)
+			-- Mirror world:remove but without hooks
+			local storage = _storages[compId]
+			if storage == nil then
+				return
 			end
+			if storage.values[slot] == nil then
+				return
+			end
+			storage.values[slot] = nil
+			local p = storage.pending
+			if p == nil then
+				p = {}
+				storage.pending = p
+			end
+			p[slot] = true
+			local ids = _compIds[slot]
+			local idsN = #ids
+			for i = idsN, 1, -1 do
+				if ids[i] == compId then
+					ids[i] = ids[idsN]
+					ids[idsN] = nil
+					break
+				end
+			end
+			markDirty(_dirty, _dirtyList, slot)
 			return
 		end
 		local storage = getStorage(_storages, compId)
 		local isNew = storage.values[slot] == nil
 		storage.values[slot] = value
 		if isNew then
-			local n = #storage.slots + 1
-			storage.slots[n] = slot
-			storage.slotIndex[slot] = n
+			local p = storage.pending
+			if p ~= nil and p[slot] then
+				p[slot] = nil -- cancel pending removal
+			else
+				local n = #storage.slots + 1
+				storage.slots[n] = slot
+				storage.slotIndex[slot] = n
+			end
 			local ids = _compIds[slot]
 			ids[#ids + 1] = compId
 			markDirty(_dirty, _dirtyList, slot)
 		end
 	end
 
+	function world:patch(entity: Entity, compId: ComponentId, fn: (unknown) -> unknown)
+		local slot = decodeSlot(entity)
+		if slot < 1 or _handles[slot] ~= entity then
+			return
+		end
+		local storage = _storages[compId]
+		if storage == nil then
+			return
+		end
+		local old = storage.values[slot]
+		if old == nil then
+			return
+		end
+		local new = fn(old)
+		world:set(entity, compId, new)
+	end
+
 	function world:remove(entity: Entity, compId: ComponentId)
-		if _storages[compId] == nil then
+		local storage = _storages[compId]
+		if storage == nil then
 			return
 		end
 		local slot = decodeSlot(entity)
 		if slot < 1 or _handles[slot] ~= entity then
 			return
 		end
-		local oldValue = removeComponentFromSlot(_storages, _compIds, slot, compId)
+		local oldValue = storage.values[slot]
 		if oldValue == nil then
 			return
+		end
+		-- Clear immediately
+		storage.values[slot] = nil
+		-- Defer slot-list removal to sync() to protect active query iterators
+		local p = storage.pending
+		if p == nil then
+			p = {}
+			storage.pending = p
+		end
+		p[slot] = true
+
+		-- Remove compId from _compIds[slot] immediately so a subsequent set
+		-- for the same component on this entity is treated as a fresh add
+		local ids = _compIds[slot]
+		local idsN = #ids
+		for i = idsN, 1, -1 do
+			if ids[i] == compId then
+				ids[i] = ids[idsN]
+				ids[idsN] = nil
+				break
+			end
 		end
 		local h = _hooks[compId]
 		if h ~= nil then
@@ -1563,10 +1665,6 @@ Plink.world = function(): World
 		if slot < 1 or _handles[slot] ~= entity then
 			return nil
 		end
-		local p = storage.pending
-		if p ~= nil and p[slot] then
-			return nil
-		end
 		return storage.values[slot]
 	end
 
@@ -1586,14 +1684,7 @@ Plink.world = function(): World
 		if slot < 1 or _handles[slot] ~= entity then
 			return false
 		end
-		if storage.values[slot] == nil then
-			return false
-		end
-		local p = storage.pending
-		if p == nil then
-			return true
-		end
-		return p[slot] == nil
+		return storage.values[slot] ~= nil
 	end
 
 	function world:hasAny(entity: Entity, ...): boolean
@@ -1610,20 +1701,26 @@ Plink.world = function(): World
 		return false
 	end
 
+	function world:hasAll(entity: Entity, ...: ComponentId): boolean
+		local slot = decodeSlot(entity)
+		if slot < 1 or _handles[slot] ~= entity then
+			return false
+		end
+		for i = 1, select("#", ...) do
+			local s = _storages[select(i, ...)]
+			if s == nil or s.values[slot] == nil then
+				return false
+			end
+		end
+		return true
+	end
+
 	function world:count(compId: ComponentId): number
 		local storage = _storages[compId]
 		if storage == nil then
 			return 0
 		end
-		local p = storage.pending
-		if p == nil then
-			return #storage.slots
-		end
-		local n = #storage.slots
-		for _ in pairs(p) do
-			n -= 1
-		end
-		return n
+		return #storage.slots
 	end
 
 	function world:each(compId: ComponentId, fn: OnAddCallback)
@@ -1633,12 +1730,14 @@ Plink.world = function(): World
 		end
 		local slots = storage.slots
 		local values = storage.values
+		local handles = _handles
 		local i = 1
 		local stop = #slots
 		while i <= stop do
 			local slot = slots[i]
-			if _handles[slot] ~= nil then
-				fn(_handles[slot], values[slot])
+			local value = values[slot]
+			if value ~= nil then -- skip slots pending removal
+				fn(handles[slot], value)
 			end
 			-- If fn removed the current slot (swap-remove), slots[i] now holds
 			-- a different slot. Do not advance i in that case.
@@ -1658,8 +1757,7 @@ Plink.world = function(): World
 			local p = storage.pending
 			if p ~= nil then
 				for slot in pairs(p) do
-					storage.values[slot] = nil
-					-- Remove from sparse set
+					-- storage.values[slot] = nil -- already cleared by world:remove
 					local idx = storage.slotIndex[slot]
 					if idx ~= nil then
 						local last = #storage.slots
@@ -1737,7 +1835,7 @@ Plink.world = function(): World
 		for i = 1, #qSlots do
 			qSlotIndex[qSlots[i]] = i
 		end
-		return q
+		return q :: Query
 	end
 
 	function world:observer(...): Observer
@@ -1822,7 +1920,7 @@ Plink.world = function(): World
 			_changeRefs = changeRefs,
 			_removeRefs = removeRefs,
 			_released = false,
-		}, ObserverMeta)
+		}, ObserverMeta) :: Observer
 	end
 
 	function world:snapshot(...): Snapshot
@@ -1849,7 +1947,7 @@ Plink.world = function(): World
 			_exclCount = 0,
 			_handles = {} :: { Entity },
 			_columns = cols,
-		}, SnapshotMeta)
+		}, SnapshotMeta) :: SnapshotInternal
 		snap:_rebuild()
 		return snap
 	end
@@ -1881,6 +1979,14 @@ Plink.world = function(): World
 		end
 		local ver = versions[slot]
 		return ver ~= nil and ver >= (_epoch - 1)
+	end
+
+	function world:orphans(fn: (entity: Entity) -> ())
+		for slot, entity in pairs(_handles) do
+			if #_compIds[slot] == 0 then
+				fn(entity)
+			end
+		end
 	end
 
 	function world:onAdd(compId: ComponentId, fn: OnAddCallback)
