@@ -54,8 +54,7 @@ export type World = {
 	hasAny: (self: World, entity: Entity, ...ComponentId) -> boolean,
 	--- Return true if the entity has ALL specified components.
 	hasAll: (self: World, entity: Entity, ...ComponentId) -> boolean,
-	--- Return the number of entities that currently have compId as of the last sync().
-	--- May be higher than the true live count if removes are pending.
+	--- Return the number of entities that currently have compId.
 	count: (self: World, compId: ComponentId) -> number,
 	--- Iterate all entities with compId without a query object.
 	--- Mutation-safe for the current entity; structural mutations to OTHER
@@ -252,48 +251,6 @@ local function markDirty(dirtySlots: { [Slot]: boolean }, dirtyList: SlotList, s
 	end
 end
 
---- Removes one component from a slot. Returns old value or nil if absent
-local function removeComponentFromSlot(
-	storages: StorageMap,
-	componentIds: ComponentIdMap,
-	slot: Slot,
-	compId: ComponentId
-): unknown
-	local storage = storages[compId]
-	if storage == nil then
-		return nil
-	end
-	local oldValue = storage.values[slot]
-	if oldValue == nil then
-		return nil
-	end
-
-	-- Mark pending to sync()
-	local p = storage.pending :: { [Slot]: true }
-	if p ~= nil then -- already pending
-		if p[slot] then
-			return nil
-		end
-	else
-		p = {}
-		storage.pending = p
-	end
-	p[slot] = true
-
-	-- Remove compId from componentIds[slot] immediately so that a subsequent
-	-- addComponentToSlot for the same compId sees it as a fresh add.
-	local ids = componentIds[slot]
-	local idsN = #ids
-	for i = idsN, 1, -1 do
-		if ids[i] == compId then
-			ids[i] = ids[idsN]
-			ids[idsN] = nil
-			break
-		end
-	end
-	return oldValue
-end
-
 --- Writes a component onto a slot. Returns true (structural add) or false (value update).
 --- Used by world:spawn only; world:set inlines this logic for possible hot-path.
 local function addComponentToSlot(
@@ -430,194 +387,53 @@ local function collectMatchingSlots(
 	exclCount: number,
 	outSlots: SlotList
 )
-	for i = #outSlots, 1, -1 do
-		outSlots[i] = nil
-	end
+	table.clear(outSlots)
 	local outN = 0
-
-	-- Select anchor: req storage with fewest current members
-	local anchorIdx = 1
+	-- Pick anchor (smallest required storage)
 	local anchorStor = storages[reqIds[1]] or makeStorage()
-	local anchorSize = #anchorStor.slots
+	local anchorSlots = anchorStor.slots
+	local anchorSize = #anchorSlots
+	local anchorIdx = 1
 	for i = 2, reqCount do
 		local s = storages[reqIds[i]]
-		local sz = s ~= nil and #s.slots or 0
+		local sz = s and #s.slots or 0
 		if sz < anchorSize then
-			anchorIdx = i
 			anchorStor = s
+			anchorSlots = s.slots
 			anchorSize = sz
+			anchorIdx = i
 		end
-	end
-	local anchorSlots = anchorStor.slots
-
-	if reqCount == 1 then
-		if exclCount == 0 then
-			for i = 1, anchorSize do
-				outN += 1
-				outSlots[outN] = anchorSlots[i]
-			end
-		else
-			for i = 1, anchorSize do
-				local slot = anchorSlots[i]
-				local ok = true
-				for j = 1, exclCount do
-					local s = storages[exclIds[j]]
-					if s ~= nil and s.values[slot] ~= nil then
-						ok = false
-						break
-					end
-				end
-				if ok then
-					outN += 1
-					outSlots[outN] = slot
-				end
-			end
-		end
-		return
-	end
-	if reqCount == 2 then
-		local otherV = storages[reqIds[anchorIdx == 1 and 2 or 1]].values
-		if exclCount == 0 then
-			for i = 1, anchorSize do
-				local slot = anchorSlots[i]
-				if otherV[slot] ~= nil then
-					outN += 1
-					outSlots[outN] = slot
-				end
-			end
-		else
-			for i = 1, anchorSize do
-				local slot = anchorSlots[i]
-				if otherV[slot] ~= nil then
-					local ok = true
-					for j = 1, exclCount do
-						local s = storages[exclIds[j]]
-						if s ~= nil and s.values[slot] ~= nil then
-							ok = false
-							break
-						end
-					end
-					if ok then
-						outN += 1
-						outSlots[outN] = slot
-					end
-				end
-			end
-		end
-		return
-	end
-	if reqCount == 3 then
-		local va: ValueTable = {}
-		local vb: ValueTable = {}
-		local f = 0
-		for i = 1, 3 do
-			if i ~= anchorIdx then
-				f += 1
-				if f == 1 then
-					va = storages[reqIds[i]].values
-				else
-					vb = storages[reqIds[i]].values
-				end
-			end
-		end
-		if exclCount == 0 then
-			for i = 1, anchorSize do
-				local slot = anchorSlots[i]
-				if va[slot] ~= nil and vb[slot] ~= nil then
-					outN += 1
-					outSlots[outN] = slot
-				end
-			end
-		else
-			for i = 1, anchorSize do
-				local slot = anchorSlots[i]
-				if va[slot] ~= nil and vb[slot] ~= nil then
-					local ok = true
-					for j = 1, exclCount do
-						local s = storages[exclIds[j]]
-						if s ~= nil and s.values[slot] ~= nil then
-							ok = false
-							break
-						end
-					end
-					if ok then
-						outN += 1
-						outSlots[outN] = slot
-					end
-				end
-			end
-		end
-		return
-	end
-	if reqCount == 4 then
-		local va: ValueTable = {}
-		local vb: ValueTable = {}
-		local vc: ValueTable = {}
-		local f = 0
-		for i = 1, 4 do
-			if i ~= anchorIdx then
-				f += 1
-				if f == 1 then
-					va = storages[reqIds[i]].values
-				elseif f == 2 then
-					vb = storages[reqIds[i]].values
-				else
-					vc = storages[reqIds[i]].values
-				end
-			end
-		end
-		if exclCount == 0 then
-			for i = 1, anchorSize do
-				local slot = anchorSlots[i]
-				if va[slot] ~= nil and vb[slot] ~= nil and vc[slot] ~= nil then
-					outN += 1
-					outSlots[outN] = slot
-				end
-			end
-		else
-			for i = 1, anchorSize do
-				local slot = anchorSlots[i]
-				if va[slot] ~= nil and vb[slot] ~= nil and vc[slot] ~= nil then
-					local ok = true
-					for j = 1, exclCount do
-						local s = storages[exclIds[j]]
-						if s ~= nil and s.values[slot] ~= nil then
-							ok = false
-							break
-						end
-					end
-					if ok then
-						outN += 1
-						outSlots[outN] = slot
-					end
-				end
-			end
-		end
-		return
 	end
 
-	-- Generic
-	local filtV = table.create(reqCount - 1) :: ValueTableList -- holds the non-anchor values tables
-	local fCount = 0
+	-- Required value tables (excluding anchor)
+	local reqVals = table.create(reqCount - 1) :: ValueTableList
+	local r = 0
 	for i = 1, reqCount do
 		if i ~= anchorIdx then
-			fCount += 1
-			filtV[fCount] = storages[reqIds[i]].values
+			r += 1
+			reqVals[r] = storages[reqIds[i]].values
 		end
+	end
+
+	-- Exclusion value tables
+	local exclVals = table.create(exclCount)
+	for i = 1, exclCount do
+		local s = storages[exclIds[i]]
+		exclVals[i] = s and s.values
 	end
 	for i = 1, anchorSize do
 		local slot = anchorSlots[i]
 		local ok = true
-		for j = 1, fCount do
-			if filtV[j][slot] == nil then
+		for j = 1, r do
+			if reqVals[j][slot] == nil then
 				ok = false
 				break
 			end
 		end
-		if ok and exclCount > 0 then
+		if ok then
 			for j = 1, exclCount do
-				local s = storages[exclIds[j]]
-				if s ~= nil and s.values[slot] ~= nil then
+				local ev = exclVals[j] :: ComponentIdList
+				if ev and ev[slot] ~= nil then
 					ok = false
 					break
 				end
@@ -637,28 +453,46 @@ type IterFn1 = () -> (Entity?, unknown)
 type IterFn2 = () -> (Entity?, unknown, unknown)
 type IterFn3 = () -> (Entity?, unknown, unknown, unknown)
 type IterFn4 = () -> (Entity?, unknown, unknown, unknown, unknown)
+type IterFn5 = () -> (Entity?, unknown, unknown, unknown, unknown, unknown)
+type IterFn6 = () -> (Entity?, unknown, unknown, unknown, unknown, unknown, unknown)
+type IterFn7 = () -> (Entity?, unknown, unknown, unknown, unknown, unknown, unknown, unknown)
+type IterFn8 = () -> (Entity?, unknown, unknown, unknown, unknown, unknown, unknown, unknown, unknown)
 
 local function makeIter1(handles: HandleMap, slots: SlotList, n: number, v1: ValueTable): IterFn1
 	local i = 0
 	return function(): (Entity?, unknown)
-		i += 1
-		if i > n then
-			return nil, nil
+		while true do
+			i += 1
+			if i > n then
+				return nil, nil
+			end
+
+			local s = slots[i]
+			local val1 = v1[s]
+
+			if val1 ~= nil then
+				return handles[s], val1
+			end
 		end
-		local s = slots[i]
-		return handles[s], v1[s]
 	end
 end
 
 local function makeIter2(handles: HandleMap, slots: SlotList, n: number, v1: ValueTable, v2: ValueTable): IterFn2
 	local i = 0
 	return function(): (Entity?, unknown, unknown)
-		i += 1
-		if i > n then
-			return nil, nil, nil
+		while true do
+			i += 1
+			if i > n then
+				return nil, nil, nil
+			end
+
+			local s = slots[i]
+			local val1, val2 = v1[s], v2[s]
+
+			if val1 ~= nil and val2 ~= nil then
+				return handles[s], val1, val2
+			end
 		end
-		local s = slots[i]
-		return handles[s], v1[s], v2[s]
 	end
 end
 
@@ -672,12 +506,19 @@ local function makeIter3(
 ): IterFn3
 	local i = 0
 	return function(): (Entity?, unknown, unknown, unknown)
-		i += 1
-		if i > n then
-			return nil, nil, nil, nil
+		while true do
+			i += 1
+			if i > n then
+				return nil, nil, nil, nil
+			end
+
+			local s = slots[i]
+			local val1, val2, val3 = v1[s], v2[s], v3[s]
+
+			if val1 ~= nil and val2 ~= nil and val3 ~= nil then
+				return handles[s], val1, val2, val3
+			end
 		end
-		local s = slots[i]
-		return handles[s], v1[s], v2[s], v3[s]
 	end
 end
 
@@ -692,12 +533,113 @@ local function makeIter4(
 ): IterFn4
 	local i = 0
 	return function(): (Entity?, unknown, unknown, unknown, unknown)
-		i += 1
-		if i > n then
-			return nil, nil, nil, nil, nil
+		while true do
+			i += 1
+			if i > n then
+				return nil, nil, nil, nil, nil
+			end
+
+			local s = slots[i]
+			local val1, val2, val3, val4 = v1[s], v2[s], v3[s], v4[s]
+
+			if val1 ~= nil and val2 ~= nil and val3 ~= nil and val4 ~= nil then
+				return handles[s], val1, val2, val3, val4
+			end
 		end
-		local s = slots[i]
-		return handles[s], v1[s], v2[s], v3[s], v4[s]
+	end
+end
+
+local function makeIter5(handles: HandleMap, slots: SlotList, n, v1, v2, v3, v4, v5): IterFn5
+	local i = 0
+	return function()
+		while true do
+			i += 1
+			if i > n then
+				return nil, nil, nil, nil, nil, nil
+			end
+
+			local s = slots[i]
+			local val1, val2, val3, val4, val5 = v1[s], v2[s], v3[s], v4[s], v5[s]
+
+			if val1 ~= nil and val2 ~= nil and val3 ~= nil and val4 ~= nil and val5 ~= nil then
+				return handles[s], val1, val2, val3, val4, val5
+			end
+		end
+	end
+end
+
+local function makeIter6(handles: HandleMap, slots: SlotList, n, v1, v2, v3, v4, v5, v6): IterFn6
+	local i = 0
+	return function()
+		while true do
+			i += 1
+			if i > n then
+				return nil, nil, nil, nil, nil, nil, nil
+			end
+
+			local s = slots[i]
+			local val1, val2, val3, val4, val5, val6 = v1[s], v2[s], v3[s], v4[s], v5[s], v6[s]
+
+			if val1 ~= nil and val2 ~= nil and val3 ~= nil and val4 ~= nil and val5 ~= nil and val6 ~= nil then
+				return handles[s], val1, val2, val3, val4, val5, val6
+			end
+		end
+	end
+end
+
+local function makeIter7(handles: HandleMap, slots: SlotList, n, v1, v2, v3, v4, v5, v6, v7): IterFn7
+	local i = 0
+	return function()
+		while true do
+			i += 1
+			if i > n then
+				return nil, nil, nil, nil, nil, nil, nil, nil
+			end
+
+			local s = slots[i]
+			local val1, val2, val3, val4, val5, val6, val7 = v1[s], v2[s], v3[s], v4[s], v5[s], v6[s], v7[s]
+
+			if
+				val1 ~= nil
+				and val2 ~= nil
+				and val3 ~= nil
+				and val4 ~= nil
+				and val5 ~= nil
+				and val6 ~= nil
+				and val7 ~= nil
+			then
+				return handles[s], val1, val2, val3, val4, val5, val6, val7
+			end
+		end
+	end
+end
+
+local function makeIter8(handles: HandleMap, slots: SlotList, n, v1, v2, v3, v4, v5, v6, v7, v8): IterFn8
+	local i = 0
+	return function()
+		while true do
+			i += 1
+			if i > n then
+				return nil, nil, nil, nil, nil, nil, nil, nil, nil
+			end
+
+			local s = slots[i]
+			local val1, val2, val3, val4, val5, val6, val7, val8 =
+				v1[s], v2[s], v3[s], v4[s], v5[s], v6[s], v7[s], v8[s]
+
+			if
+				val1 ~= nil
+				and val2 ~= nil
+				and val3 ~= nil
+				and val4 ~= nil
+				and val5 ~= nil
+				and val6 ~= nil
+				and val7 ~= nil
+				and val8 ~= nil
+			then
+				return handles[s], val1, val2, val3, val4, val5, val6, val7, val8
+			end
+		end
 	end
 end
 
@@ -960,41 +902,113 @@ function QueryProto:each(fn: (...unknown) -> ())
 	local reqCount = self._reqCount
 	local rv = self._reqValues
 
-	-- _slots is only modified in world:sync()
 	if reqCount == 1 then
 		local v1 = rv[1]
 		for i = 1, n do
 			local s = slots[i]
-			fn(handles[s], v1[s])
+			local val1 = v1[s]
+			if val1 ~= nil then
+				fn(handles[s], val1)
+			end
 		end
 	elseif reqCount == 2 then
 		local v1, v2 = rv[1], rv[2]
 		for i = 1, n do
 			local s = slots[i]
-			fn(handles[s], v1[s], v2[s])
+			local val1, val2 = v1[s], v2[s]
+			if val1 ~= nil and val2 ~= nil then
+				fn(handles[s], val1, val2)
+			end
 		end
 	elseif reqCount == 3 then
 		local v1, v2, v3 = rv[1], rv[2], rv[3]
 		for i = 1, n do
 			local s = slots[i]
-			fn(handles[s], v1[s], v2[s], v3[s])
+			local val1, val2, val3 = v1[s], v2[s], v3[s]
+			if val1 ~= nil and val2 ~= nil and val3 ~= nil then
+				fn(handles[s], val1, val2, val3)
+			end
 		end
 	elseif reqCount == 4 then
 		local v1, v2, v3, v4 = rv[1], rv[2], rv[3], rv[4]
 		for i = 1, n do
 			local s = slots[i]
-			fn(handles[s], v1[s], v2[s], v3[s], v4[s])
+			local val1, val2, val3, val4 = v1[s], v2[s], v3[s], v4[s]
+			if val1 ~= nil and val2 ~= nil and val3 ~= nil and val4 ~= nil then
+				fn(handles[s], val1, val2, val3, val4)
+			end
 		end
-	else
-		-- Generic path
+	elseif reqCount == 5 then
+		local v1, v2, v3, v4, v5 = rv[1], rv[2], rv[3], rv[4], rv[5]
+		for i = 1, n do
+			local s = slots[i]
+			local val1, val2, val3, val4, val5 = v1[s], v2[s], v3[s], v4[s], v5[s]
+			if val1 ~= nil and val2 ~= nil and val3 ~= nil and val4 ~= nil and val5 ~= nil then
+				fn(handles[s], val1, val2, val3, val4, val5)
+			end
+		end
+	elseif reqCount == 6 then
+		local v1, v2, v3, v4, v5, v6 = rv[1], rv[2], rv[3], rv[4], rv[5], rv[6]
+		for i = 1, n do
+			local s = slots[i]
+			local val1, val2, val3, val4, val5, val6 = v1[s], v2[s], v3[s], v4[s], v5[s], v6[s]
+			if val1 ~= nil and val2 ~= nil and val3 ~= nil and val4 ~= nil and val5 ~= nil and val6 ~= nil then
+				fn(handles[s], val1, val2, val3, val4, val5, val6)
+			end
+		end
+	elseif reqCount == 7 then
+		local v1, v2, v3, v4, v5, v6, v7 = rv[1], rv[2], rv[3], rv[4], rv[5], rv[6], rv[7]
+		for i = 1, n do
+			local s = slots[i]
+			local val1, val2, val3, val4, val5, val6, val7 = v1[s], v2[s], v3[s], v4[s], v5[s], v6[s], v7[s]
+			if
+				val1 ~= nil
+				and val2 ~= nil
+				and val3 ~= nil
+				and val4 ~= nil
+				and val5 ~= nil
+				and val6 ~= nil
+				and val7 ~= nil
+			then
+				fn(handles[s], val1, val2, val3, val4, val5, val6, val7)
+			end
+		end
+	elseif reqCount == 8 then
+		local v1, v2, v3, v4, v5, v6, v7, v8 = rv[1], rv[2], rv[3], rv[4], rv[5], rv[6], rv[7], rv[8]
+		for i = 1, n do
+			local s = slots[i]
+			local val1, val2, val3, val4, val5, val6, val7, val8 =
+				v1[s], v2[s], v3[s], v4[s], v5[s], v6[s], v7[s], v8[s]
+			if
+				val1 ~= nil
+				and val2 ~= nil
+				and val3 ~= nil
+				and val4 ~= nil
+				and val5 ~= nil
+				and val6 ~= nil
+				and val7 ~= nil
+				and val8 ~= nil
+			then
+				fn(handles[s], val1, val2, val3, val4, val5, val6, val7, val8)
+			end
+		end
+	else -- Generic path
 		local packed = table.create(reqCount + 1)
 		for i = 1, n do
 			local s = slots[i]
-			packed[1] = handles[s]
+			local valid = true
 			for j = 1, reqCount do
-				packed[j + 1] = rv[j][s]
+				local value = rv[j][s]
+				if value == nil then
+					valid = false
+					break
+				end
+				packed[j + 1] = value
 			end
-			fn(_unpack(packed, 1, reqCount + 1))
+			if valid then
+				packed[1] = handles[s]
+				fn(_unpack(packed, 1, reqCount + 1))
+			end
 		end
 	end
 end
@@ -1013,22 +1027,34 @@ function QueryProto:iter(): () -> ...any
 		return makeIter3(handles, slots, n, rv[1], rv[2], rv[3])
 	elseif reqCount == 4 then
 		return makeIter4(handles, slots, n, rv[1], rv[2], rv[3], rv[4])
+	elseif reqCount == 5 then
+		return makeIter5(handles, slots, n, rv[1], rv[2], rv[3], rv[4], rv[5])
+	elseif reqCount == 6 then
+		return makeIter6(handles, slots, n, rv[1], rv[2], rv[3], rv[4], rv[5], rv[6])
+	elseif reqCount == 7 then
+		return makeIter7(handles, slots, n, rv[1], rv[2], rv[3], rv[4], rv[5], rv[6], rv[7])
+	elseif reqCount == 8 then
+		return makeIter8(handles, slots, n, rv[1], rv[2], rv[3], rv[4], rv[5], rv[6], rv[7], rv[8])
 	end
 
 	-- Generic path
 	local packed = table.create(reqCount + 1)
 	local i = 0
-	return function()
-		i += 1
-		if i > n then
-			return nil
+	return function(): ...any
+		while true do
+			i += 1
+			if i > n then
+				return nil
+			end
+			local s = slots[i]
+			if rv[1][s] ~= nil then
+				packed[1] = handles[s]
+				for j = 1, reqCount do
+					packed[j + 1] = rv[j][s]
+				end
+				return _unpack(packed, 1, reqCount + 1)
+			end
 		end
-		local s = slots[i]
-		packed[1] = handles[s]
-		for j = 1, reqCount do
-			packed[j + 1] = rv[j][s]
-		end
-		return _unpack(packed, 1, reqCount + 1)
 	end
 end
 
@@ -1387,7 +1413,7 @@ Plink.world = function(): World
 		return entity, slot
 	end
 
-	--- Removes all components, fires onRemove hooks, marks dirty
+	--- Removes all components immediately, fires onRemove hooks, defers slot-list removal to sync()
 	local function clearEntitySlot(slot: Slot)
 		local ids = _compIds[slot]
 		local idsN = #ids
@@ -1397,15 +1423,35 @@ Plink.world = function(): World
 		local entity = _handles[slot]
 		for ci = idsN, 1, -1 do
 			local compId = ids[ci]
-			local oldValue = removeComponentFromSlot(_storages, _compIds, slot, compId)
-			if oldValue ~= nil then
-				local h = _hooks[compId]
-				if h ~= nil then
-					local cbs = h.onRemove
-					if cbs ~= nil then
-						for i = 1, #cbs do
-							cbs[i](entity, oldValue)
-						end
+			local storage = _storages[compId]
+			if storage == nil then
+				continue
+			end
+			local oldValue = storage.values[slot]
+			if oldValue == nil then
+				continue
+			end
+			storage.values[slot] = nil -- Clear immediately
+
+			-- Defer slot-list removal to sync() to protect active query iterators
+			local p = storage.pending :: { [Slot]: true }
+			if p == nil then
+				p = {}
+				storage.pending = p
+			end
+			p[slot] = true
+
+			-- ids[ci] is removed by setting it to the last element and shrinking
+			-- We iterate backwards so this is safe in-place
+			ids[ci] = ids[idsN]
+			ids[idsN] = nil
+			idsN -= 1
+			local h = _hooks[compId]
+			if h ~= nil then
+				local cbs = h.onRemove
+				if cbs ~= nil then
+					for i = 1, #cbs do
+						cbs[i](entity, oldValue)
 					end
 				end
 			end
@@ -1557,7 +1603,7 @@ Plink.world = function(): World
 				return
 			end
 			storage.values[slot] = nil
-			local p = storage.pending
+			local p = storage.pending :: { [Slot]: true }
 			if p == nil then
 				p = {}
 				storage.pending = p
@@ -1626,7 +1672,7 @@ Plink.world = function(): World
 		-- Clear immediately
 		storage.values[slot] = nil
 		-- Defer slot-list removal to sync() to protect active query iterators
-		local p = storage.pending
+		local p = storage.pending :: { [Slot]: true }
 		if p == nil then
 			p = {}
 			storage.pending = p
@@ -1668,6 +1714,20 @@ Plink.world = function(): World
 		return storage.values[slot]
 	end
 
+	function world:getAll(entity: Entity): { [ComponentId]: unknown }
+		local slot = decodeSlot(entity)
+		if slot < 1 or _handles[slot] ~= entity then
+			return {}
+		end
+		local ids = _compIds[slot]
+		local out = {}
+		for i = 1, #ids do
+			local cid = ids[i]
+			out[cid] = _storages[cid].values[slot]
+		end
+		return out
+	end
+
 	function world:has(entity: Entity, compId: ComponentId): boolean
 		local storage = _storages[compId]
 		if storage == nil then
@@ -1677,9 +1737,10 @@ Plink.world = function(): World
 		do -- inlined `decodeSlot`
 			if entity < ENTITY_STRIDE then
 				slot = entity
+			else
+				local gen = _floor(entity * INV_STRIDE)
+				slot = entity - gen * ENTITY_STRIDE
 			end
-			local gen = _floor(entity * INV_STRIDE)
-			slot = entity - gen * ENTITY_STRIDE
 		end
 		if slot < 1 or _handles[slot] ~= entity then
 			return false
@@ -1720,7 +1781,14 @@ Plink.world = function(): World
 		if storage == nil then
 			return 0
 		end
-		return #storage.slots
+		local n = #storage.slots
+		local p = storage.pending
+		if p ~= nil then
+			for _ in pairs(p) do
+				n -= 1
+			end
+		end
+		return n
 	end
 
 	function world:each(compId: ComponentId, fn: OnAddCallback)
