@@ -142,6 +142,7 @@ type Storage = {
 	slotIndex: { [Slot]: number },
 	values: { [Slot]: unknown },
 	pending: { [Slot]: true }?,
+	pendingCount: number,
 	versions: { [Slot]: number }?,
 }
 type StorageMap = { [ComponentId]: Storage }
@@ -231,7 +232,7 @@ local function makeHookEntry(): HookEntry
 end
 
 local function makeStorage(): Storage
-	return { slots = {}, slotIndex = {}, values = {} }
+	return { slots = {}, slotIndex = {}, values = {}, pendingCount = 0 }
 end
 
 --- Creates storage for compId if it does not yet exist
@@ -278,6 +279,7 @@ local function addComponentToSlot(
 	-- Add path (new or re-add after pending removal)
 	if isPending then
 		pending[slot] = nil -- Cancel pending removal
+		storage.pendingCount -= 1
 	end
 	storage.values[slot] = value
 	if versions ~= nil then
@@ -849,13 +851,11 @@ end
 
 function QueryProto:_rebuild()
 	local slots = self._slots
-	local slotIndex = self._slotIndex
-	-- Clear slotIndex using the slot list, then clear the slot list
+	local slotIndex = self._slotIndex :: SlotIndex
+	-- Clear slotIndex & slot list using the slot list
 	for i = #slots, 1, -1 do
+		slotIndex[slots[i]] = nil
 		slots[i] = nil
-	end
-	for k in pairs(slotIndex) do
-		slotIndex[k] = nil
 	end
 	collectMatchingSlots(self._storages, self._reqIds, self._exclIds, self._reqCount, self._exclCount, slots)
 	-- Rebuild the index
@@ -889,10 +889,8 @@ function QueryProto:release()
 	local slots = self._slots
 	local slotIndex = self._slotIndex
 	for i = #slots, 1, -1 do
+		slotIndex[slots[i]] = nil
 		slots[i] = nil
-	end
-	for k in pairs(slotIndex) do
-		slotIndex[k] = nil
 	end
 end
 
@@ -1394,6 +1392,7 @@ Plink.world = function(): World
 	local _dirty: { [Slot]: boolean } = {}
 	local _dirtyList: SlotList = {}
 	local _epoch = 0
+	local _pendingStorages: StorageList = {}
 
 	-- Factory helpers
 	local function allocEntity(): (Entity, Slot)
@@ -1440,7 +1439,11 @@ Plink.world = function(): World
 				p = {}
 				storage.pending = p
 			end
+			if storage.pendingCount == 0 then
+				_pendingStorages[#_pendingStorages + 1] = storage
+			end
 			p[slot] = true
+			storage.pendingCount += 1
 
 			-- ids[ci] is removed by setting it to the last element and shrinking
 			-- We iterate backwards so this is safe in-place
@@ -1477,7 +1480,7 @@ Plink.world = function(): World
 
 	function world:spawn(components: { [ComponentId]: unknown }): Entity
 		local entity, slot = allocEntity()
-		for compId, value in pairs(components) do
+		for compId, value in components do
 			if value ~= nil then
 				local isNew = addComponentToSlot(_storages, _compIds, slot, compId, value, _epoch)
 				if isNew then
@@ -1551,6 +1554,7 @@ Plink.world = function(): World
 			local p = storage.pending
 			if p ~= nil and p[slot] then
 				p[slot] = nil -- cancel the deferred slot-list removal
+				storage.pendingCount -= 1
 			else
 				-- New: extend set
 				local n = #storage.slots + 1
@@ -1609,7 +1613,11 @@ Plink.world = function(): World
 				p = {}
 				storage.pending = p
 			end
+			if storage.pendingCount == 0 then
+				_pendingStorages[#_pendingStorages + 1] = storage
+			end
 			p[slot] = true
+			storage.pendingCount += 1
 			local ids = _compIds[slot]
 			local idsN = #ids
 			for i = idsN, 1, -1 do
@@ -1629,6 +1637,7 @@ Plink.world = function(): World
 			local p = storage.pending
 			if p ~= nil and p[slot] then
 				p[slot] = nil -- cancel pending removal
+				storage.pendingCount -= 1
 			else
 				local n = #storage.slots + 1
 				storage.slots[n] = slot
@@ -1678,7 +1687,11 @@ Plink.world = function(): World
 			p = {}
 			storage.pending = p
 		end
+		if storage.pendingCount == 0 then
+			_pendingStorages[#_pendingStorages + 1] = storage
+		end
 		p[slot] = true
+		storage.pendingCount += 1
 
 		-- Remove compId from _compIds[slot] immediately so a subsequent set
 		-- for the same component on this entity is treated as a fresh add
@@ -1782,14 +1795,7 @@ Plink.world = function(): World
 		if storage == nil then
 			return 0
 		end
-		local n = #storage.slots
-		local p = storage.pending
-		if p ~= nil then
-			for _ in pairs(p) do
-				n -= 1
-			end
-		end
-		return n
+		return #storage.slots - storage.pendingCount
 	end
 
 	function world:each(compId: ComponentId, fn: OnAddCallback)
@@ -1819,13 +1825,14 @@ Plink.world = function(): World
 	-- Slot-major order: all queries for one dirty slot are updated before moving
 	-- to the next slot.
 	function world:sync()
-		-- Flush pending removals from all storages that have them
-		-- Probably we can implement a separate list of storages-with-pending to micro-optimize it.
-		-- Not really worth it since sync never should be placed in hot paths + more bookkeeping.
-		for _, storage in pairs(_storages) do
+		-- Flush pending removals for storages that have any
+		local pendingN = #_pendingStorages
+		for i = pendingN, 1, -1 do
+			local storage = _pendingStorages[i]
+			_pendingStorages[i] = nil
 			local p = storage.pending
 			if p ~= nil then
-				for slot in pairs(p) do
+				for slot in p do
 					-- storage.values[slot] = nil -- already cleared by world:remove
 					local idx = storage.slotIndex[slot]
 					if idx ~= nil then
@@ -1838,9 +1845,10 @@ Plink.world = function(): World
 						storage.slots[last] = nil
 						storage.slotIndex[slot] = nil
 					end
-					p[slot] = nil
 				end
+				table.clear(p)
 			end
+			storage.pendingCount = 0
 		end
 
 		-- Dirty-slot -> queryRefresh
@@ -2051,7 +2059,7 @@ Plink.world = function(): World
 	end
 
 	function world:orphans(fn: (entity: Entity) -> ())
-		for slot, entity in pairs(_handles) do
+		for slot, entity in _handles do
 			if #_compIds[slot] == 0 then
 				fn(entity)
 			end
